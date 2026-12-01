@@ -7,6 +7,10 @@ from urllib.parse import quote_plus
 from PySide6.QtCore import Qt, QEvent, QProcess, QProcessEnvironment, QUrl, QTimer, QPropertyAnimation, QEasingCurve, QSize, QRect
 from PySide6.QtGui import QPixmap, QPainter, QPen, QColor, QIcon, QPainterPath, QFontMetrics
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkDiskCache, QLocalSocket, QLocalServer
+from youtube_policy import (
+    is_youtube_rate_limited, mpv_ytdl_raw_options as build_mpv_ytdl_raw_options,
+    ytdlp_network_arguments, youtube_playback_error_hint,
+)
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea,
@@ -37,7 +41,7 @@ def resolve_ytdlp():
 
 def ytdlp_arguments(arguments):
     """Isolate RoxyTube from global yt-dlp config while allowing an app-owned config."""
-    args = ["--ignore-config"]
+    args = ["--ignore-config"] + ytdlp_network_arguments()
     if APP_YTDLP_CONFIG.is_file():
         args.extend(["--config-locations", str(APP_YTDLP_CONFIG)])
     if APP_DENO.is_file() and os.access(APP_DENO, os.X_OK):
@@ -65,14 +69,9 @@ def mpv_process_environment():
 
 
 def mpv_ytdl_raw_options(quality):
-    """Pass the isolated yt-dlp config policy through MPV's ytdl_hook."""
-    resolution = quality.replace("p", "") if quality != "Auto" else "1080"
-    options = ["ignore-config=", "sub-langs=none", f"format-sort=res:{resolution}"]
-    if APP_YTDLP_CONFIG.is_file():
-        options.append(f"config-locations={APP_YTDLP_CONFIG}")
-    if APP_DENO.is_file() and os.access(APP_DENO, os.X_OK):
-        options.append(f"js-runtimes=deno:{APP_DENO}")
-    return ",".join(options)
+    """Pass RoxyTube's resilient extraction policy through MPV's ytdl_hook."""
+    deno = APP_DENO if APP_DENO.is_file() and os.access(APP_DENO, os.X_OK) else None
+    return build_mpv_ytdl_raw_options(quality, APP_YTDLP_CONFIG, deno)
 
 
 YTDLP = resolve_ytdlp()
@@ -842,6 +841,7 @@ class MainWindow(QMainWindow):
         self.fullscreen_hide_timer.setSingleShot(True)
         self.fullscreen_hide_timer.timeout.connect(self.hide_fullscreen_controls)
         self.fallback_qualities = []
+        self.player_stderr_buffer = ""
         self.background_playback = False
         self.playlist_items = []
         self.mini_title_text = ""
@@ -2047,6 +2047,10 @@ class MainWindow(QMainWindow):
             pass
         process = QProcess(self)
         self.player_process = process
+        self.player_stderr_buffer = ""
+        process.readyReadStandardError.connect(
+            lambda p=process: self.capture_player_stderr(p)
+        )
         # Attach MPV to the native Qt child window; do not create a separate
         # top-level MPV window. HG680P's verified audible ALSA route is dmix.
         args = ["--no-osc", f"--vo={MPV_VO}",
@@ -2228,8 +2232,22 @@ class MainWindow(QMainWindow):
                 else None,
         )
 
+    def capture_player_stderr(self, process):
+        if process is not self.player_process:
+            return
+        try:
+            chunk = bytes(process.readAllStandardError()).decode("utf-8", "replace")
+        except RuntimeError:
+            return
+        if chunk:
+            self.player_stderr_buffer = (self.player_stderr_buffer + chunk)[-12000:]
+
     def retry_lower_quality(self, process, reason):
         if process is not self.player_process or self.playback_started:
+            return False
+        # A 429 is an access/rate-limit failure, not a resolution or decoder
+        # problem. Lowering quality only repeats the same blocked extraction.
+        if is_youtube_rate_limited(self.player_stderr_buffer):
             return False
         self.set_mini_controls_enabled(False)
         self.player_process = None
@@ -2254,6 +2272,7 @@ class MainWindow(QMainWindow):
 
     def player_finished(self, process, exit_code):
         if process is self.player_process:
+            self.capture_player_stderr(process)
             if self.retry_lower_quality(process, "Stream gagal dibuka."):
                 return
             finished_naturally = (
@@ -2280,7 +2299,8 @@ class MainWindow(QMainWindow):
                 if self.pages.currentWidget() == self.player_page:
                     self.player_status.setText(
                         "Pemutaran selesai." if finished_naturally
-                        else "Pemutaran selesai atau stream terputus."
+                        else youtube_playback_error_hint(self.player_stderr_buffer)
+                        or "Pemutaran selesai atau stream terputus."
                     )
         try:
             process.deleteLater()
@@ -2289,6 +2309,7 @@ class MainWindow(QMainWindow):
 
     def player_error(self, process):
         if process is self.player_process:
+            self.capture_player_stderr(process)
             if self.retry_lower_quality(process, "MPV gagal membuka stream."):
                 return
             self.player_process = None
@@ -2300,7 +2321,10 @@ class MainWindow(QMainWindow):
             )
             self.set_playback_controls_enabled(False)
             self.set_mini_controls_enabled(False)
-            self.player_status.setText("MPV gagal dijalankan.")
+            self.player_status.setText(
+                youtube_playback_error_hint(self.player_stderr_buffer)
+                or "MPV gagal dijalankan."
+            )
         try:
             process.deleteLater()
         except RuntimeError:
