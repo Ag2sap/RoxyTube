@@ -38,13 +38,14 @@ def mpv_ytdl_raw_options(quality, config_file=None, deno_path=None):
 
 
 def is_youtube_rate_limited(stderr):
-    """Recognize YouTube's HTTP 429/rate-limit errors from yt-dlp or MPV logs."""
+    """Recognize terminal 429 errors, not webpage warnings followed by success."""
     message = str(stderr or "").lower()
-    return (
-        "http error 429" in message
-        or "too many requests" in message
-        or "rate limit" in message
-        or "ratelimit" in message
+    lines = message.splitlines() or [message]
+    return any(
+        ("429" in line or "too many requests" in line or "rate limit" in line or "ratelimit" in line)
+        and "warning" not in line
+        and ("error" in line or "blocked" in line)
+        for line in lines
     )
 
 
