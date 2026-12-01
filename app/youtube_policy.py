@@ -29,7 +29,6 @@ def mpv_ytdl_raw_options(quality, config_file=None, deno_path=None):
         "retries=3",
         "extractor-retries=3",
         "retry-sleep=[http:exp=1:8]",
-        "retry-sleep=[extractor:exp=1:4]",
     ]
     if config_file and Path(config_file).is_file():
         options.append(f"config-locations={config_file}")
