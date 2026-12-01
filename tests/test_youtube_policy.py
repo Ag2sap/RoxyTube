@@ -32,8 +32,13 @@ class YouTubePolicyTests(unittest.TestCase):
         options = mpv_ytdl_raw_options("Auto")
         self.assertIn("format-sort=res:1080", options)
 
-    def test_http_429_is_not_misclassified_as_quality_failure(self):
+    def test_recoverable_webpage_429_warning_does_not_block_fallbacks(self):
         log = "WARNING: Unable to download webpage: HTTP Error 429: Too Many Requests"
+        self.assertFalse(is_youtube_rate_limited(log))
+        self.assertEqual(youtube_playback_error_hint(log), "")
+
+    def test_terminal_http_429_is_not_misclassified_as_quality_failure(self):
+        log = "ERROR: [youtube] HTTP Error 429: Too Many Requests"
         self.assertTrue(is_youtube_rate_limited(log))
         self.assertIn("HTTP 429", youtube_playback_error_hint(log))
         self.assertIn("tidak menurunkan resolusi", youtube_playback_error_hint(log))
